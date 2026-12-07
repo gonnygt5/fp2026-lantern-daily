@@ -56,7 +56,7 @@
     const people = raw.people.map(person => {
       const segments = person.seg.map((segment, index) => Object.assign({ order: index }, segment))
         .sort((a, b) => a.t0 - b.t0 || a.order - b.order);
-      const finish = segments.find(s => s.k === 's' && s.s === 'FIN');
+      const finish = segments.find(s => s.k === 's' && (s.s === 'FIN' || s.s === 'FIN2'));
       const sent = segments.find(s => s.k === 'h');
       const finishTime = finish ? finish.t1 : null;
       // 締め後に到着した人は元の sim に h 区間がないため、FIN 到着時刻から退場表示する。
@@ -66,7 +66,7 @@
       return {
         id: person.id, color: person.c, segments,
         starts: segments.map(s => s.t0),
-        finishTime, homeTime,
+        finishTime, homeTime, exit: segments.some(s => s.s === 'FIN2' || s.b === 'FIN2') ? 'FIN2-REC' : 'FIN-REC',
         returnDuration: 120 + (person.id * 37 % 61)
       };
     });
@@ -79,17 +79,17 @@
     // 台の横に列を伸ばし、長い列は折り返す。
     const directions = {
       K1: [-1, 1], K2: [1, 1], K3: [1, 1], K4: [-1, 1],
-      K5: [-1, 1], K6: [-1, 1], K7: [1, 1], CHK: [-1, 1], FIN: [1, 1]
+      K5: [-1, 1], K6: [-1, 1], K7: [1, 1], CHK: [-1, 1], FIN: [1, 1], FIN2: [1, 1]
     };
     const direction = directions[name] || [1, 1];
-    const across = name === 'FIN' ? 23 : 15;
+    const across = name === 'FIN' || name === 'FIN2' ? 23 : 15;
     const col = index % across, row = Math.floor(index / across);
     return [origin[0] + direction[0] * (14 + col * 6), origin[1] + direction[1] * (8 + row * 6)];
   }
 
   function snapshot(model, time) {
-    const queues = { K1: [], K2: [], K3: [], K4: [], K5: [], K6: [], K7: [], CHK: [], FIN: [] };
-    const busy = { K1: 0, K2: 0, K3: 0, K4: 0, K5: 0, K6: 0, K7: 0, CHK: 0, FIN: 0 };
+    const queues = { K1: [], K2: [], K3: [], K4: [], K5: [], K6: [], K7: [], CHK: [], FIN: [], FIN2: [] };
+    const busy = { K1: 0, K2: 0, K3: 0, K4: 0, K5: 0, K6: 0, K7: 0, CHK: 0, FIN: 0, FIN2: 0 };
     const active = [];
     const geometry = model.geometry;
     for (const person of model.people) {
@@ -97,12 +97,12 @@
       if (person.finishTime !== null && time >= person.finishTime) {
         if (time < person.finishTime + person.returnDuration) {
           kind = 'returned';
-          position = pathPoint(geometry.paths['FIN-REC'], (time - person.finishTime) / person.returnDuration);
+          position = pathPoint(geometry.paths[person.exit] || geometry.paths['FIN-REC'], (time - person.finishTime) / person.returnDuration);
         }
       } else if (person.homeTime !== null && time >= person.homeTime) {
         if (time < person.homeTime + person.returnDuration) {
           kind = 'sentHome';
-          position = pathPoint(geometry.paths['FIN-REC'], (time - person.homeTime) / person.returnDuration);
+          position = pathPoint(geometry.paths[person.exit] || geometry.paths['FIN-REC'], (time - person.homeTime) / person.returnDuration);
         }
       } else {
         let index = upperBound(person.starts, time) - 1;
@@ -137,7 +137,7 @@
     }
     Object.keys(queues).forEach(name => {
       queues[name].sort((a, b) => a.segment.t0 - b.segment.t0 || a.id - b.id);
-      queues[name].forEach((dot, index) => { dot.position = queuePosition(name, index, geometry.points[name]); });
+      if (geometry.points[name]) queues[name].forEach((dot, index) => { dot.position = queuePosition(name, index, geometry.points[name]); });
     });
     const done = upperBound(model.finishTimes, time);
     const logIndex = Math.max(0, upperBound(model.logTimes, time) - 1);

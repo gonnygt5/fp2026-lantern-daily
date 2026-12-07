@@ -28,6 +28,7 @@
       const tag = document.createElement('span');
       tag.style.left = (100 * point[0] / 820) + '%';
       tag.style.top = (100 * point[1] / 820) + '%';
+      if (name === 'FIN2') { tag.style.marginLeft = '34px'; tag.style.marginTop = '-15px'; }
       panel.el.querySelector('.markers').append(tag);
       panel.markers.set(name, tag);
     }
@@ -56,12 +57,14 @@
       ctx.beginPath(); ctx.fillStyle = colors[dot.kind] || colors[dot.color] || '#eee';
       ctx.arc(dot.position[0], dot.position[1], dot.kind === 'queue' ? 2.5 : 3.4, 0, 2 * Math.PI); ctx.fill();
     }
-    const names = {FIN:'フィナーレ', REC:'受付', CHK:'チェッカー'};
+    const two = panel.settings && panel.settings.finaleGroups > 1;
+    const names = {FIN:two ? 'フィナーレ01' : 'フィナーレ', FIN2:'フィナーレ02', REC:'受付', CHK:'チェッカー'};
     for (const [key, tag] of panel.markers) {
+      tag.hidden = key === 'FIN2' && !two;
       const label = names[key] || '屋外' + key.slice(1);
       tag.textContent = key === 'REC' ? label : label + ' ' + (snap.queues[key]?.length || 0);
     }
-    metric(panel, 'done', snap.done + '人'); metric(panel, 'queue', snap.queues.FIN.length + '人');
+    metric(panel, 'done', snap.done + '人'); metric(panel, 'queue', (snap.queues.FIN.length + (snap.queues.FIN2?.length || 0)) + '人');
   }
   function showTime() {
     const t = Number(byId('time').value);
@@ -71,9 +74,17 @@
   function read(id) { return Number(byId(id).value); }
   // 日の流れ（土曜型・日曜型）と来場の人数（実績・1,000本）。両方とも「1,000本」の欄と同じ入力を使う
   const expanded = {};
-  function day() { return data.days[byId('day').value]; }
+  // 平日型は平日の記録がまだ無いため、12/6（日）の到着と回り方を使う
+  function dayKey() { return byId('day').value === 'w' ? '6' : byId('day').value; }
+  function day() { return data.days[dayKey()]; }
+  function dayLabel() { return byId('day').value === 'w' ? '平日型（12/6日曜の到着と回り方を流用）' : day().label; }
+  function opening() { // 金土日はすべて16:00。平日（月〜木）は受付・チェッカー・言花あそびが16:30、屋外・フィナーレが17:00
+    const h = Number(byId('opening').value);
+    return h === 17 ? {reception:16.5 * 3600, venue:17 * 3600, text:'平日 17:00開場（受付・チェッカー・言花あそびは16:30、屋外・フィナーレは17:00）'}
+      : {reception:16 * 3600, venue:16 * 3600, text:'16:00開場（金土日・受付から屋外・フィナーレまですべて16:00）'};
+  }
   function agents() {
-    const key = byId('day').value, base = data.days[key].agents || data.input.agents;
+    const key = dayKey(), base = data.days[key].agents || data.input.agents;
     if (byId('volume').value !== '1000') return base;
     return expanded[key] || (expanded[key] = FPSimAuto.expand(base, 1000));
   }
@@ -88,7 +99,8 @@
     const hands = rows.map(p => read(p.id + '-hand')), changed = hands.some(v => Math.abs(v - d.finaleHandoff) > 1e-9);
     const box = byId('premise'); box.replaceChildren();
     const line = (label, text) => { const p = document.createElement('p'), b = document.createElement('b'); b.textContent = label + '：'; p.append(b, text); box.append(p); };
-    line('いまの前提', d.label + 'の到着と回り方・受付 ' + a.length + '本（フィナーレ希望 ' + intent + '本）' + (byId('volume').value === '1000' ? '・1,000本の想定は全員が希望' : '・その日の実績'));
+    line('開場', opening().text + (byId('day').value === 'w' ? '。平日の記録はまだ無いため12/6（日）の到着と回り方を使い、16:30より前の受付は16:30に寄せています' : ''));
+    line('いまの前提', dayLabel() + 'の到着と回り方・受付 ' + a.length + '本（フィナーレ希望 ' + intent + '本）' + (byId('volume').value === '1000' ? '・1,000本の想定は全員が希望' : '・その日の実績'));
     line('フィナーレの入れ替え', 'その日の実測中央値 ' + d.finaleHandoff.toFixed(2) + '秒（' + d.finaleHandoffN + '交代）を初期値にしています' + (changed ? '。いまは手で変えた値（通常 ' + hands[0] + '秒・短縮 ' + hands[1] + '秒）' : ''));
     line('屋外の入れ替え', outside);
     line('締めの規則', '20:30に間に合わなくなる人は、残りの屋外を飛ばしてフィナーレへ向かう（列の途中でも、間に合う最後の時刻で抜ける）');
@@ -115,6 +127,7 @@
       panel.settings = {
         seed:1, record:true, policy:'rush', venueRoute:'guide', customFinale:sec, finaleExtra:extra, finaleStations:count, finaleGroups:groups,
         outdoorDurations:{regular:video, seventh:Math.max(27.5, video)}, routeMode:byId('route').value,
+        receptionOpen:opening().reception, kioskOpen:opening().venue, finaleOpen:opening().venue,
         kioskHandoff:mode === 'fixed' ? read('out-handoff-sec') : mode === 'measured' ? day().kioskHandoff : undefined
       };
       const raw = FPSimAuto.simulate(input(), panel.settings);
@@ -123,7 +136,7 @@
       metric(panel, 'served', raw.finaleDone, '人'); metric(panel, 'capacity', panel.capacity, '人/時');
       const util = raw.venues.map(v => Math.round(100 * v.util) + '%').join('・');
       panel.el.querySelector('[data-m="reach"]').textContent = '20:30までに会場に着いた ' + raw.arrivedByCut + '人 ／ 会場の稼働 ' + util +
-        (raw.finaleDone >= raw.arrivedByCut - 2 && groups > 1 ? '（着いた人はほぼ全員受け入れ済み。これ以上は屋外の行程が上限）' : '') +
+        (raw.finaleDone >= raw.intent ? '（希望者全員が体験済み）' : raw.finaleDone >= raw.arrivedByCut - 2 && groups > 1 ? '（着いた人はほぼ全員受け入れ済み。これ以上は屋外の行程が上限）' : '') +
         (raw.skipped ? ' ／ 20:30に間に合わず残りの屋外を飛ばした ' + raw.skipped + '人' : '');
     }
     const results = rows.map(p => p.model.raw), delta = results[1].finaleDone - results[0].finaleDone;
@@ -146,7 +159,7 @@
         const [h,m] = clock.split(':').map(Number);
         return sum + (h*3600+m*60 < end ? count : 0);
       }, 0);
-      const real = byId('day').value === '5' && byId('volume').value !== '1000';
+      const real = byId('day').value === '5' && byId('volume').value !== '1000' && byId('opening').value === '16';
       return [(hour === 20.5 ? '20:30' : hour + ':00'), real ? actual + '人' : '—',
         ...results.map(r => r.people.filter(v => v.finStart !== null && v.finStart < end).length + '人')];
     });
@@ -186,12 +199,12 @@
     stop();
     document.querySelectorAll('input[type=number]').forEach(el => {el.value=el.defaultValue;});
     for (const panel of rows) byId(panel.id + '-third').checked = true;
-    for (const id of ['day','volume','route','outside-handoff','normal-stations','rush-stations','normal-groups','rush-groups']) byId(id).selectedIndex=0;
+    for (const id of ['day','opening','volume','route','outside-handoff','normal-stations','rush-stations','normal-groups','rush-groups']) byId(id).selectedIndex=0;
     applyDayHandoff();
     byId('time').value=66600;byId('speed').value=120;calculate();
   };
-  for (const el of document.querySelectorAll('input[type=number], .station-count, .third-wait input, #volume, #route, #outside-handoff')) el.addEventListener('input', calculate);
-  byId('day').addEventListener('input', () => {applyDayHandoff(); calculate();});
+  for (const el of document.querySelectorAll('input[type=number], .station-count, .third-wait input, #volume, #opening, #route, #outside-handoff')) el.addEventListener('input', calculate);
+  byId('day').addEventListener('input', () => {byId('opening').value = byId('day').value === 'w' ? '17' : '16'; applyDayHandoff(); calculate();});
   applyDayHandoff();
   calculate();
 })();

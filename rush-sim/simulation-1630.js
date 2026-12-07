@@ -26,7 +26,8 @@
     dwell: 60,              // 1 区間ごとの寄り道・写真などの平均秒（指数分布）。今日の数に合わせて決めた
     kioskOpen: H(16, 0), kioskClose: H(21, 0),
     k04Down: null,  // 12/5 に 04 が止まっていた 10 分
-    finaleOpen: H(16, 30), finaleCut: H(20, 30),
+    finaleOpen: H(16, 0), finaleCut: H(20, 30),   // 12/7 後藤さん: 金土日はすべて16:00開場（平日は屋外・フィナーレ17:00、受付16:30）
+    receptionOpen: H(16, 0), // 受付の開始。これより前の記録の到着は受付開始の時刻に寄せる
     finaleGroups: 1,
     finaleStations: 2,      // 同時に体験できる人数（子機 A／B）
     finaleScale: 1.0,       // フィナーレ 1 回の秒の倍率（今の実測の分布 × これ）
@@ -59,7 +60,7 @@
     base.forEach(a => {
       let n = Math.floor(o.arrivalScale); if (R() < o.arrivalScale - n) n++;
       for (let c = 0; c < n; c++) {
-        if (c === 0) { people.push({ t: a.t, c: a.c, route: a.route.slice(), intent: a.intent }); continue; }
+        if (c === 0) { people.push({ t: Math.max(a.t, o.receptionOpen), c: a.c, route: a.route.slice(), intent: a.intent }); continue; }
         const b = base[Math.floor(R() * base.length)];
         const g = (R() + R() + R() - 1.5) * 2 * 8 * 60 * 0.82;
         people.push({ t: Math.min(H(20, 15), Math.max(o.kioskOpen, a.t + g)), c: b.c, route: b.route.slice(), intent: b.intent });
@@ -106,7 +107,7 @@
       const dt = times[p.group];
       if (o.venueRoute === 'guide') groups[p.group].approaching.set(p.id, now + dt);
       p.finArrive = now + dt;
-      seg(p, {k:'w', a:from, b:'FIN', t0:now, t1:p.finArrive});
+      seg(p, {k:'w', a:from, b:p.group === 1 ? 'FIN2' : 'FIN', t0:now, t1:p.finArrive});
       at(p.finArrive, () => arriveF(p, p.finArrive));
     }
     // 締めの規則（12/7・既定で有効）: フィナーレ希望の人は、20:30 に間に合わなくなるなら残りの屋外を飛ばしてフィナーレへ向かう。
@@ -249,8 +250,9 @@
         const sv = o.customFinale ?? (group.applied ? 49.50 : 84.45);
         const seat = group.seats.indexOf(Math.min(...group.seats));
         group.seats[seat] = t + sv + o.finaleExtra;
-        seg(p, { k: 'q', s: 'FIN', t0: p.qIn, t1: t });
-        seg(p, { k: 's', s: 'FIN', t0: t, t1: t + sv });
+        const fin = group.index === 1 ? 'FIN2' : 'FIN';
+        seg(p, { k: 'q', s: fin, t0: p.qIn, t1: t });
+        seg(p, { k: 's', s: fin, t0: t, t1: t + sv });
         p.finStart = t; p.finWait = t - p.qIn; F.n++; F.served.push(p);
         p.finEnd = t + sv; p.leave = p.finEnd; seg(p, { k: 'x', t0: p.finEnd });
         at(p.finEnd + o.finaleExtra, () => { group.free++; tryF(group, p.finEnd + o.finaleExtra); });
@@ -264,7 +266,7 @@
     // 締めの時刻に列に残った人を数える
     at(o.finaleCut + 0.001, () => {
       F.cutList = groups.flatMap(g => g.q); F.cutQueue = F.cutList.length;
-      F.cutList.forEach(p => { p.sentHome = o.finaleCut; seg(p, { k: 'q', s: 'FIN', t0: p.qIn, t1: o.finaleCut }); seg(p, { k: 'h', t0: o.finaleCut }); });
+      F.cutList.forEach(p => { p.sentHome = o.finaleCut; seg(p, { k: 'q', s: p.group === 1 ? 'FIN2' : 'FIN', t0: p.qIn, t1: o.finaleCut }); seg(p, { k: 'h', t0: o.finaleCut }); });
       for (const group of groups) group.q = [];
     });
     at(o.kioskClose, () => { for (let k = 1; k <= 7; k++) tryK(k, o.kioskClose); });
