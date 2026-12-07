@@ -35,6 +35,10 @@
     stagger: 0,             // 2 人同時のずらし（案 A の上限秒。0 なら今の作り）
     checkerDwell: 20,       // checkerModel 'fixed' のときチェッカーで止まる秒（12/5 までの仮。列はできない）
     routeMode: 'fixed',     // 'fixed' = 12/5 の記録の順で回る ／ 'free' = 残りの台のうち、列の待ち＋歩く時間が一番短い台へ（案内で誘導した場合）
+    order: 'record',        // 回る順番の仮定（12/8）。'record' = 記録の順 ／ 'random' = ばらばら ／ 'from1' = 全員が 01 から同じ周り方 ／ 'spread' = 始める台と回る向きを均等に分けて一周。回る台の組は記録のまま
+    balk: 0,                // 混雑を避ける（仮）。着いた台の前にこの人数以上いたら、列がこれより短い残りの台へ移る（いちばん近い台。1 区間で 1 回まで）。0 = 移らない
+    detourShare: 0,         // 寄り道（仮）。屋外の台と台の間で、お店や他のコンテンツに寄る割合。0 = なし
+    detourMean: 900,        // 寄り道 1 回の平均秒。5 分＋指数分布
     checkerModel: 'queue',  // 'queue' = チェッカー 1 台に並ぶ（12/6 から）／ 'fixed' = 前の作り
     checkerStations: 1,     // 会場で動いているチェッカーは FP-CHECKER（checker-02）の 1 台
     checkerSec7: 22.7,      // 7 つそろいの人の演出（読み取り 0.8＋組み上がり 2.5＋地図 5.0＋花 1.1＋0.8＋リング 7.0＋ガラスが引く 2.2＋出発の案内 3.3）
@@ -50,6 +54,18 @@
     rush: null,             // 自動切り替え { on, off, N(分), closeOn(秒), minus(秒) }。'always' なら常に混雑
     rushMinus: 16.4,        // 混雑モードで 1 回から減る秒（子機 78.4→62.0）
   };
+  // 回る順番の並べ替え。人ごとに回る台の組は変えず、順番だけ変える
+  // 園内を一周する順（12/5・12/6 の記録で多い順番 1→2→3→7→5→6→4 と、その逆回り）
+  const LOOP = [1, 2, 3, 7, 5, 6, 4];
+  function reorder(route, order, R, id) {
+    if (order === 'random') {
+      const a = route.slice();
+      for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(R() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+      return a;
+    }
+    const start = order === 'spread' ? id % 7 : 0, dir = order === 'spread' && Math.floor(id / 7) % 2 ? -1 : 1;
+    return LOOP.map((_, i) => LOOP[((start + dir * i) % 7 + 7) % 7]).filter(k => route.includes(k));
+  }
   function simulate(input, opt) {
     const o = Object.assign({}, DEFAULTS, opt || {});
     const R = rng(o.seed * 7919 + 13);
@@ -69,6 +85,7 @@
     people.sort((x, y) => x.t - y.t);
     people.forEach((p, i) => { p.id = i; p.f = 0.8 + R() * 0.45; p.seg = o.record ? [] : null; p.waitK = 0; p.done = 0; p.lastAct = null; p.finStart = null; p.wantPre = R() < o.checkerPreShare; p.wantPost = R() < o.checkerPostShare; });
     if (Number.isInteger(o.admissionLimit)) people.splice(o.admissionLimit);
+    if (o.order !== 'record') for (const p of people) p.route = reorder(p.route, o.order, rng(o.seed * 104729 + p.id), p.id);
     const heap = new Heap(); let seq = 0; const at = (t, f) => heap.push(t, seq++, f);
     const K = {}; for (let k = 1; k <= 7; k++) K[k] = { q: [], busy: false, n: 0, waitSum: 0, maxQ: 0 };
     const groups = Array.from({length:o.finaleGroups}, (_, index) => ({
@@ -78,7 +95,7 @@
     let destination = 0;
     for (const p of people) if (p.intent) p.group = destination++ % groups.length;
     const F = { n: 0, lastStart: -1e9, served: [], cutQueue: 0 };
-    people.forEach(p => { p.random = rng(o.seed * 8191 + p.id); });
+    people.forEach(p => { p.random = rng(o.seed * 8191 + p.id); p.detourRandom = rng(o.seed * 15485863 + p.id); p.detours = 0; p.balks = 0; });
     const exp = (p, m) => -Math.log(1 - p.random()) * m;
     const walkT = (p, a, b) => dist(a, b) / (o.walk * p.f) + (b === 'FIN' || b === 'CHK' ? 0 : exp(p, o.dwell));
     // The entrance-side turn is modelled on the approach to CHK. The final leg
@@ -127,13 +144,21 @@
       }
       if (o.routeMode === 'free' && p.done < p.route.length) {
         const left = p.route.slice(p.done); let best = 0, bs = 1e18;
-        left.forEach((k, i) => { const sc = (K[k].q.length + (K[k].busy ? 1 : 0)) * (o.video + 1.2) + dist(from, 'K' + k) / (o.walk * p.f); if (sc < bs) { bs = sc; best = i; } });
+        left.forEach((k, i) => { const sc = (K[k].q.length + (K[k].busy ? 1 : 0)) * (videoOf(p) + 1.2) + dist(from, 'K' + k) / (o.walk * p.f); if (sc < bs) { bs = sc; best = i; } });
         if (best) { const k = left[best]; p.route.splice(p.done + best, 1); p.route.splice(p.done, 0, k); }
       }
       const next = p.route[p.done];
       if (next !== undefined) {
         const to = 'K' + next, dt = walkT(p, from, to);
         if (useDeadline(p) && t + dt + videoOf(p) + finWalk(p, to) > o.finaleCut) { skipToFinale(p, t, from); return; }
+        let stay = 0;
+        if (o.detourShare && from[0] === 'K' && p.detourRandom() < o.detourShare) {
+          stay = 300 - Math.log(1 - p.detourRandom()) * Math.max(0, o.detourMean - 300);
+          // 20:30 に間に合わなくなる寄り道はしない
+          if (useDeadline(p) && t + stay + dt + videoOf(p) + finWalk(p, to) > o.finaleCut) stay = 0;
+          else { p.detours++; seg(p, { k: 'c', s: from, t0: t, t1: t + stay }); }
+        }
+        t += stay;
         seg(p, { k: 'w', a: from, b: to, t0: t, t1: t + dt });
         at(t + dt, () => arriveK(p, t + dt, next));
       } else if (p.intent) {
@@ -164,6 +189,8 @@
         const est = t + ahead * (videoOf(p) + handEst(k)) / (o.kioskServers || 1);
         if (est + videoOf(p) + finWalk(p, 'K' + k) > o.finaleCut) { skipToFinale(p, t, 'K' + k); return; }
       }
+      if (o.balk && !p.balked && balkFrom(p, t, k)) return;
+      p.balked = false;
       p.qIn = t; S.q.push(p); S.maxQ = Math.max(S.maxQ, S.q.length);
       if (useDeadline(p)) {
         const leaveAt = o.finaleCut - finWalk(p, 'K' + k);
@@ -171,6 +198,20 @@
           S.q.splice(i, 1); seg(p, { k: 'q', s: 'K' + k, t0: p.qIn, t1: Math.max(t, leaveAt) }); skipToFinale(p, Math.max(t, leaveAt), 'K' + k); });
       }
       tryK(k, t);
+    }
+    const ahead = k => K[k].q.length + (K[k].busyN || 0);
+    function balkFrom(p, t, k) {
+      if (ahead(k) < o.balk) return false;
+      const here = 'K' + k, far = j => dist(here, 'K' + j);
+      const open = p.route.slice(p.done + 1).filter(j => ahead(j) < o.balk).sort((a, b) => far(a) - far(b));
+      if (!open.length) return false;
+      const alt = open[0], to = 'K' + alt, dt = far(alt) / (o.walk * p.f);
+      if (useDeadline(p) && t + dt + videoOf(p) + finWalk(p, to) > o.finaleCut) return false;
+      p.route.splice(p.route.indexOf(alt, p.done), 1); p.route.splice(p.done, 0, alt);
+      p.balked = true; p.balks++;
+      seg(p, { k: 'w', a: here, b: to, t0: t, t1: t + dt });
+      at(t + dt, () => arriveK(p, t + dt, alt));
+      return true;
     }
     function tryK(k, t) {
       const S = K[k]; if ((S.busyN||0) >= (o.kioskServers||1) || !S.q.length) return;
@@ -295,6 +336,8 @@
       firstFinale: F.served.length ? F.served[0].finStart : null,
       arrivedByCut: people.filter(p => p.intent && p.finArrive !== undefined && p.finArrive <= o.finaleCut).length,
       skipped: people.filter(p => p.skipped).length,
+      balks: people.reduce((n, p) => n + p.balks, 0), balkPeople: people.filter(p => p.balks).length,
+      detours: people.reduce((n, p) => n + p.detours, 0), detourPeople: people.filter(p => p.detours).length,
       venues: groups.map((g, i) => { const v = F.served.filter(p => p.group === i); let b = 0;
         v.forEach(p => { b += Math.max(0, Math.min(o.finaleCut, p.finEnd + o.finaleExtra) - Math.max(o.finaleOpen, p.finStart)); });
         return { n: v.length, util: b / (o.finaleStations * (o.finaleCut - o.finaleOpen)) }; }),
