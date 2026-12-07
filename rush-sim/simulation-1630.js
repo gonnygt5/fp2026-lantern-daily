@@ -70,9 +70,24 @@
     if (Number.isInteger(o.admissionLimit)) people.splice(o.admissionLimit);
     const heap = new Heap(); let seq = 0; const at = (t, f) => heap.push(t, seq++, f);
     const K = {}; for (let k = 1; k <= 7; k++) K[k] = { q: [], busy: false, n: 0, waitSum: 0, maxQ: 0 };
-    const groups = Array.from({length:o.finaleGroups}, () => ({q:[], free:o.finaleStations}));
+    // 会場（組）ごとに席の空く時刻を持つ。2組以上なら、最後の屋外を出た時点で一番早く始められる会場へ案内する
+    // （12/7 修正: 以前は受付順に交互へ固定で割り振っていたため、片方に列ができてももう片方が空いたままになることがあった）
+    const groups = Array.from({length:o.finaleGroups}, () => ({q:[], free:o.finaleStations, seats:Array(o.finaleStations).fill(o.finaleOpen), approaching:new Map(), n:0, busy:0}));
     let destination = 0;
     for (const p of people) if (p.intent) p.group = destination++ % groups.length;
+    function startEstimate(group, arrival) {
+      const clocks = group.seats.slice();
+      const cycle = o.finaleSeconds + o.finaleExtra;
+      const ahead = [...group.q.map(p => p.finArrive), ...group.approaching.values()].filter(t => t <= arrival).sort((a, b) => a - b);
+      for (const eta of ahead) { const s = clocks.indexOf(Math.min(...clocks)); clocks[s] = Math.max(eta, clocks[s]) + cycle; }
+      return Math.max(arrival, Math.min(...clocks));
+    }
+    function chooseGroup(p, arrival) {
+      if (groups.length < 2 || o.finaleRoute === 'split') return;
+      let best = 0, bs = Infinity;
+      groups.forEach((g, i) => { const s = startEstimate(g, arrival); if (s < bs - 1e-9) { bs = s; best = i; } });
+      p.group = best; groups[best].approaching.set(p.id, arrival);
+    }
     const F = { n: 0, lastStart: -1e9, served: [], cutQueue: 0 };
     people.forEach(p => { p.random = rng(o.seed * 8191 + p.id); });
     const exp = (p, m) => -Math.log(1 - p.random()) * m;
@@ -96,7 +111,7 @@
       } else if (p.intent) {
         if (o.checkerModel !== 'fixed' && !p.wantPost) {
           const df = walkT(p, from, 'FIN'); seg(p, { k: 'w', a: from, b: 'FIN', t0: t, t1: t + df });
-          p.finArrive = t + df; at(t + df, () => arriveF(p, t + df)); return;
+          p.finArrive = t + df; chooseGroup(p, t + df); at(t + df, () => arriveF(p, t + df)); return;
         }
         const d1 = walkT(p, from, 'CHK');
         seg(p, { k: 'w', a: from, b: 'CHK', t0: t, t1: t + d1 });
@@ -153,7 +168,7 @@
       p.waitC = 0; p.preDone = true; p.cPre = false; C.n++; C.nPre = C.n;
       goNext(p, t, 'CHK');
     }
-    function arriveF(p, t) { if (t > o.finaleCut) return; p.qIn = t; const group = groups[p.group]; group.q.push(p); tryF(group, t); }
+    function arriveF(p, t) { const group = groups[p.group]; group.approaching.delete(p.id); if (t > o.finaleCut) return; p.qIn = t; group.q.push(p); tryF(group, t); }
     function tryF(group, t) {
       while (group.free > 0 && group.q.length) {
         if (t < o.finaleOpen) { if (!group.wake) { group.wake = true; at(o.finaleOpen, () => { group.wake = false; tryF(group, o.finaleOpen); }); } return; }
@@ -166,6 +181,8 @@
         const sv = o.finaleSeconds;
         seg(p, { k: 'q', s: 'FIN', t0: p.qIn, t1: t });
         seg(p, { k: 's', s: 'FIN', t0: t, t1: t + sv });
+        const seat = group.seats.indexOf(Math.min(...group.seats)); group.seats[seat] = t + sv + o.finaleExtra;
+        group.n++; group.busy += Math.max(0, Math.min(o.finaleCut, t + sv + o.finaleExtra) - Math.max(o.finaleOpen, t));
         p.finStart = t; p.finWait = t - p.qIn; F.n++; F.served.push(p);
         p.finEnd = t + sv; p.leave = p.finEnd; seg(p, { k: 'x', t0: p.finEnd });
         at(p.finEnd + o.finaleExtra, () => { group.free++; tryF(group, p.finEnd + o.finaleExtra); });
@@ -206,6 +223,9 @@
       finaleIdleMin: (() => { const a = o.finaleOpen, b = o.finaleCut; let busy = 0; F.served.forEach(p => { busy += Math.max(0, Math.min(b, p.finEnd) - Math.max(a, p.finStart)); }); return (groups.length * o.finaleStations * (b - a) - busy) / 60; })(),
       rushSessions: F.rushN || 0, switches: F.sw || 0,
       firstFinale: F.served.length ? F.served[0].finStart : null,
+      // フィナーレに 20:30 までに着けた人（＝屋外の行程を終えて会場の前まで来られた人）と、会場ごとの人数・稼働率（入れ替えを含む）
+      arrivedByCut: people.filter(p => p.intent && p.finArrive !== undefined && p.finArrive <= o.finaleCut).length,
+      venues: groups.map(g => ({ n: g.n, util: g.busy / (o.finaleStations * (o.finaleCut - o.finaleOpen)) })),
     };
   }
   root.FPSimAuto = { simulate, DEFAULTS, H };

@@ -95,13 +95,17 @@
       panel.model = view.prepareScenario({ id:panel.id }, raw, geo);
       panel.capacity = Math.round(groups * count * 3600 / (sec + extra));
       metric(panel, 'served', raw.finaleDone, '人'); metric(panel, 'capacity', panel.capacity, '人/時');
+      const util = raw.venues.map(v => Math.round(100 * v.util) + '%').join('・');
+      panel.el.querySelector('[data-m="reach"]').textContent = '20:30までに会場に着いた ' + raw.arrivedByCut + '人 ／ 会場の稼働 ' + util +
+        (raw.finaleDone >= raw.arrivedByCut - 2 && groups > 1 ? '（着いた人はほぼ全員受け入れ済み。これ以上は屋外の行程が上限）' : '');
     }
     const results = rows.map(p => p.model.raw), delta = results[1].finaleDone - results[0].finaleDone;
     const cols = ['条件','通常版からの設定','短縮版からの設定'];
     byId('difference').textContent = 'フィナーレ利用を想定する' + results[0].intent + '人のうち、受け入れ人数の差は' + Math.abs(delta) + '人です。' + (delta ? (delta > 0 ? '短縮版' : '通常版') + 'からの設定で多く受け入れられます。' : '');
     const pair = (title, get) => [title, ...results.map(get)];
     comparisonTable(byId('compare-table'), cols, [
-      pair('当日の来場人数', r => r.total + '人'), pair('20:30までに受け入れ', r => r.finaleDone + '人'),
+      pair('当日の来場人数', r => r.total + '人'), pair('20:30までに会場に着いた', r => r.arrivedByCut + '人'), pair('20:30までに受け入れ', r => r.finaleDone + '人'),
+      pair('会場ごとの稼働', r => r.venues.map(v => Math.round(100 * v.util) + '%').join('・')),
       pair('締め時刻に列に残る', r => r.inQueueAtCut + '人'), pair('締め時刻より後に到着', r => r.lateArrive + '人'),
       pair('フィナーレの待ち時間（中央値）', r => r.finaleWaitMed.toFixed(1) + '分'),
       pair('フィナーレの待ち時間（90%点）', r => r.finaleWaitP90.toFixed(1) + '分'),
