@@ -69,6 +69,30 @@
     for (const panel of rows) drawPanel(panel, t);
   }
   function read(id) { return Number(byId(id).value); }
+  // 日の流れ（土曜型・日曜型）と来場の人数（実績・1,000本）。両方とも「1,000本」の欄と同じ入力を使う
+  const expanded = {};
+  function day() { return data.days[byId('day').value]; }
+  function agents() {
+    const key = byId('day').value, base = data.days[key].agents || data.input.agents;
+    if (byId('volume').value !== '1000') return base;
+    return expanded[key] || (expanded[key] = FPSimAuto.expand(base, 1000));
+  }
+  function input() { return Object.assign({}, data.input, {agents:agents()}); }
+  function applyDayHandoff() {
+    for (const panel of rows) { const el = byId(panel.id + '-hand'); el.value = day().finaleHandoff; el.defaultValue = day().finaleHandoff; }
+  }
+  function showPremise() {
+    const d = day(), a = agents(), intent = a.filter(p => p.intent).length, mode = byId('outside-handoff').value;
+    const outside = mode === 'measured' ? 'その日の各台の実測中央値（' + d.kioskHandoff.map((v, i) => '0' + (i + 1) + ' ' + v.toFixed(1) + '秒').join('・') + '）'
+      : mode === 'fixed' ? read('out-handoff-sec') + '秒（指定）' : '12/5の全回の分布';
+    const hands = rows.map(p => read(p.id + '-hand')), changed = hands.some(v => Math.abs(v - d.finaleHandoff) > 1e-9);
+    const box = byId('premise'); box.replaceChildren();
+    const line = (label, text) => { const p = document.createElement('p'), b = document.createElement('b'); b.textContent = label + '：'; p.append(b, text); box.append(p); };
+    line('いまの前提', d.label + 'の到着と回り方・受付 ' + a.length + '本（フィナーレ希望 ' + intent + '本）' + (byId('volume').value === '1000' ? '・1,000本の想定は全員が希望' : '・その日の実績'));
+    line('フィナーレの入れ替え', 'その日の実測中央値 ' + d.finaleHandoff.toFixed(2) + '秒（' + d.finaleHandoffN + '交代）を初期値にしています' + (changed ? '。いまは手で変えた値（通常 ' + hands[0] + '秒・短縮 ' + hands[1] + '秒）' : ''));
+    line('屋外の入れ替え', outside);
+    line('締めの規則', '20:30に間に合わなくなる人は、残りの屋外を飛ばしてフィナーレへ向かう（列の途中でも、間に合う最後の時刻で抜ける）');
+  }
   function calculate() {
     const custom = byId('outside-handoff').value === 'fixed';
     byId('handoff-label').hidden = !custom;
@@ -79,6 +103,7 @@
       return;
     }
     byId('notice').textContent = '';
+    showPremise();
     for (const panel of rows) {
       const count = read(panel.id + '-stations');
       const groups = read(panel.id + '-groups');
@@ -86,18 +111,20 @@
       const sec = Number((read(panel.id + '-fin') + wait).toFixed(2)), extra = read(panel.id + '-hand');
       panel.el.querySelector('.third-wait').hidden = count !== 3;
       panel.el.querySelector('[data-m="effective"]').textContent = '試算する演出時間 ' + sec.toFixed(2) + ' 秒';
+      const video = read(panel.id + '-out'), mode = byId('outside-handoff').value;
       panel.settings = {
-        seed:1, record:true, video:read(panel.id + '-out'), finaleSeconds:sec, finaleExtra:extra, finaleStations:count, finaleGroups:groups,
-        arrivalScale:read('arrivals'), routeMode:byId('route').value,
-        kioskHandoff:custom ? read('out-handoff-sec') : undefined
+        seed:1, record:true, policy:'rush', venueRoute:'guide', customFinale:sec, finaleExtra:extra, finaleStations:count, finaleGroups:groups,
+        outdoorDurations:{regular:video, seventh:Math.max(27.5, video)}, routeMode:byId('route').value,
+        kioskHandoff:mode === 'fixed' ? read('out-handoff-sec') : mode === 'measured' ? day().kioskHandoff : undefined
       };
-      const raw = FPSimAuto.simulate(data.input, panel.settings);
+      const raw = FPSimAuto.simulate(input(), panel.settings);
       panel.model = view.prepareScenario({ id:panel.id }, raw, geo);
       panel.capacity = Math.round(groups * count * 3600 / (sec + extra));
       metric(panel, 'served', raw.finaleDone, '人'); metric(panel, 'capacity', panel.capacity, '人/時');
       const util = raw.venues.map(v => Math.round(100 * v.util) + '%').join('・');
       panel.el.querySelector('[data-m="reach"]').textContent = '20:30までに会場に着いた ' + raw.arrivedByCut + '人 ／ 会場の稼働 ' + util +
-        (raw.finaleDone >= raw.arrivedByCut - 2 && groups > 1 ? '（着いた人はほぼ全員受け入れ済み。これ以上は屋外の行程が上限）' : '');
+        (raw.finaleDone >= raw.arrivedByCut - 2 && groups > 1 ? '（着いた人はほぼ全員受け入れ済み。これ以上は屋外の行程が上限）' : '') +
+        (raw.skipped ? ' ／ 20:30に間に合わず残りの屋外を飛ばした ' + raw.skipped + '人' : '');
     }
     const results = rows.map(p => p.model.raw), delta = results[1].finaleDone - results[0].finaleDone;
     const cols = ['条件','通常版からの設定','短縮版からの設定'];
@@ -119,7 +146,8 @@
         const [h,m] = clock.split(':').map(Number);
         return sum + (h*3600+m*60 < end ? count : 0);
       }, 0);
-      return [(hour === 20.5 ? '20:30' : hour + ':00'), actual + '人',
+      const real = byId('day').value === '5' && byId('volume').value !== '1000';
+      return [(hour === 20.5 ? '20:30' : hour + ':00'), real ? actual + '人' : '—',
         ...results.map(r => r.people.filter(v => v.finStart !== null && v.finStart < end).length + '人')];
     });
     comparisonTable(byId('cumulative'), ['時刻','12/5実績','通常設定','短縮設定'], cumulative);
@@ -129,11 +157,11 @@
   function showAlternatives() {
     const values = [];
     for (const out of rows) for (const fin of rows) {
-      const f = fin.settings, seconds = out.settings.video;
-      const options = {...f, video:seconds, record:false};
+      const f = fin.settings, durations = out.settings.outdoorDurations;
+      const options = {...f, outdoorDurations:durations, record:false}, src = input();
       let count=0;
-      for (let seed=1;seed<=20;seed++) count+=FPSimAuto.simulate(data.input,{...options,seed}).finaleDone;
-      values.push([seconds+' 秒', f.finaleGroups+'組×'+f.finaleStations+'人・'+f.finaleSeconds+' 秒', f.finaleExtra+' 秒', (count/20).toFixed(1)+' 人']);
+      for (let seed=1;seed<=20;seed++) count+=FPSimAuto.simulate(src,{...options,seed}).finaleDone;
+      values.push([durations.regular+' 秒', f.finaleGroups+'組×'+f.finaleStations+'人・'+f.customFinale+' 秒', f.finaleExtra+' 秒', (count/20).toFixed(1)+' 人']);
     }
     comparisonTable(byId('scenario-table'), ['屋外','フィナーレ','入れ替え','受け入れ'],values);
   }
@@ -158,9 +186,12 @@
     stop();
     document.querySelectorAll('input[type=number]').forEach(el => {el.value=el.defaultValue;});
     for (const panel of rows) byId(panel.id + '-third').checked = true;
-    for (const id of ['arrivals','route','outside-handoff','normal-stations','rush-stations','normal-groups','rush-groups']) byId(id).selectedIndex=0;
+    for (const id of ['day','volume','route','outside-handoff','normal-stations','rush-stations','normal-groups','rush-groups']) byId(id).selectedIndex=0;
+    applyDayHandoff();
     byId('time').value=66600;byId('speed').value=120;calculate();
   };
-  for (const input of document.querySelectorAll('input[type=number], .station-count, .third-wait input, #arrivals, #route, #outside-handoff')) input.addEventListener('input', calculate);
+  for (const el of document.querySelectorAll('input[type=number], .station-count, .third-wait input, #volume, #route, #outside-handoff')) el.addEventListener('input', calculate);
+  byId('day').addEventListener('input', () => {applyDayHandoff(); calculate();});
+  applyDayHandoff();
   calculate();
 })();
