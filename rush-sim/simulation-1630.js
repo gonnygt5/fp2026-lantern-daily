@@ -1,0 +1,212 @@
+// FP2026 混雑シミュレーション（12/5 の来場を入力に、屋外の演出の秒・フィナーレの作りを変えて回す）
+// ブラウザと node の両方で動く。時刻は「その日の 0 時からの秒」。
+(function (root) {
+  'use strict';
+  function rng(seed) { // mulberry32
+    let a = seed >>> 0;
+    return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+  }
+  function Heap() { this.a = []; }
+  Heap.prototype.push = function (t, seq, f) {
+    const a = this.a; a.push([t, seq, f]); let i = a.length - 1;
+    while (i > 0) { const p = (i - 1) >> 1; if (a[p][0] < a[i][0] || (a[p][0] === a[i][0] && a[p][1] < a[i][1])) break; [a[p], a[i]] = [a[i], a[p]]; i = p; }
+  };
+  Heap.prototype.pop = function () {
+    const a = this.a, top = a[0], last = a.pop();
+    if (a.length) { a[0] = last; let i = 0; for (;;) { const l = 2 * i + 1, r = l + 1; let m = i;
+      if (l < a.length && (a[l][0] < a[m][0] || (a[l][0] === a[m][0] && a[l][1] < a[m][1]))) m = l;
+      if (r < a.length && (a[r][0] < a[m][0] || (a[r][0] === a[m][0] && a[r][1] < a[m][1]))) m = r;
+      if (m === i) break; [a[m], a[i]] = [a[i], a[m]]; i = m; } }
+    return top;
+  };
+  const H = (h, m) => h * 3600 + m * 60;
+  const DEFAULTS = {
+    video: 24,            // 屋外の演出の秒（今＝約 22 秒。短い版は 15／12）
+    walk: 1.0,              // 歩く速さ m/s（ランタンを持って・夜・人混み）
+    dwell: 60,              // 1 区間ごとの寄り道・写真などの平均秒（指数分布）。今日の数に合わせて決めた
+    kioskOpen: H(16, 0), kioskClose: H(21, 0),
+    k04Down: null,  // 12/5 に 04 が止まっていた 10 分
+    finaleOpen: H(16, 30), finaleCut: H(20, 30),
+    finaleGroups: 1,
+    finaleStations: 2,      // 同時に体験できる人数（子機 A／B）
+    finaleScale: 1.0,       // フィナーレ 1 回の秒の倍率（今の実測の分布 × これ）
+    finaleMinus: 0,         // フィナーレ 1 回から削る秒（タッチを省く・最後の場面を縮める）
+    stagger: 0,             // 2 人同時のずらし（案 A の上限秒。0 なら今の作り）
+    checkerDwell: 20,       // checkerModel 'fixed' のときチェッカーで止まる秒（12/5 までの仮。列はできない）
+    routeMode: 'fixed',     // 'fixed' = 12/5 の記録の順で回る ／ 'free' = 残りの台のうち、列の待ち＋歩く時間が一番短い台へ（案内で誘導した場合）
+    checkerModel: 'queue',  // 'queue' = チェッカー 1 台に並ぶ（12/6 から）／ 'fixed' = 前の作り
+    checkerStations: 1,     // 会場で動いているチェッカーは FP-CHECKER（checker-02）の 1 台
+    checkerSec7: 22.7,      // 7 つそろいの人の演出（読み取り 0.8＋組み上がり 2.5＋地図 5.0＋花 1.1＋0.8＋リング 7.0＋ガラスが引く 2.2＋出発の案内 3.3）
+    checkerSec0: 15.0,      // 花 0 個（受付の直後・初期状態）: 読み取り 0.8＋組み上がり 2.5＋地図 5.0＋1.25＋ガラスが引く 2.2＋出発の案内 3.3
+    checkerSecPerFlower: 0.16, // 7 つ未満の人は 15.0＋0.16×花の数
+    checkerHandle: 3,       // 置く・離す・次の人と入れ替わる秒（実測なし・仮）
+    checkerPreShare: 1,     // 受付の直後にチェッカーへ寄る人の割合（12/6 後藤さん: チェッカーは受付の通りの向こう側で、全員が受付の直後に 1 回だけ寄る）
+    checkerPostShare: 0,    // 屋外を回ったあとには寄らない（12/6 後藤さんの訂正）
+    checkerScale: 1,        // チェッカー 1 人あたりの倍率（0.7＝−30%、0.5＝−50%）
+    arrivalScale: 1.0,      // 来場の倍率（1.5／2 が週末想定）
+    seed: 1,
+    record: false,          // 人ごとの動き（地図の点）を残すか
+    rush: null,             // 自動切り替え { on, off, N(分), closeOn(秒), minus(秒) }。'always' なら常に混雑
+    rushMinus: 16.4,        // 混雑モードで 1 回から減る秒（子機 78.4→62.0）
+  };
+  function simulate(input, opt) {
+    const o = Object.assign({}, DEFAULTS, opt || {});
+    const R = rng(o.seed * 7919 + 13);
+    const D = input.dist, hand = input.handoffSamples, fcyc = input.finaleCycleSamples;
+    const dist = (a, b) => a === b ? 0 : (D[a + '-' + b] || 150);
+    // 来場者を作る（倍率 > 1 なら写しを足す。写しは別の人の回り方を借り、時刻を ±8 分ずらす）
+    const base = input.agents; const people = [];
+    base.forEach(a => {
+      let n = Math.floor(o.arrivalScale); if (R() < o.arrivalScale - n) n++;
+      for (let c = 0; c < n; c++) {
+        if (c === 0) { people.push({ t: a.t, c: a.c, route: a.route.slice(), intent: a.intent }); continue; }
+        const b = base[Math.floor(R() * base.length)];
+        const g = (R() + R() + R() - 1.5) * 2 * 8 * 60 * 0.82;
+        people.push({ t: Math.min(H(20, 15), Math.max(o.kioskOpen, a.t + g)), c: b.c, route: b.route.slice(), intent: b.intent });
+      }
+    });
+    people.sort((x, y) => x.t - y.t);
+    people.forEach((p, i) => { p.id = i; p.f = 0.8 + R() * 0.45; p.seg = o.record ? [] : null; p.waitK = 0; p.done = 0; p.lastAct = null; p.finStart = null; p.wantPre = R() < o.checkerPreShare; p.wantPost = R() < o.checkerPostShare; });
+    if (Number.isInteger(o.admissionLimit)) people.splice(o.admissionLimit);
+    const heap = new Heap(); let seq = 0; const at = (t, f) => heap.push(t, seq++, f);
+    const K = {}; for (let k = 1; k <= 7; k++) K[k] = { q: [], busy: false, n: 0, waitSum: 0, maxQ: 0 };
+    const groups = Array.from({length:o.finaleGroups}, () => ({q:[], free:o.finaleStations}));
+    let destination = 0;
+    for (const p of people) if (p.intent) p.group = destination++ % groups.length;
+    const F = { n: 0, lastStart: -1e9, served: [], cutQueue: 0 };
+    people.forEach(p => { p.random = rng(o.seed * 8191 + p.id); });
+    const exp = (p, m) => -Math.log(1 - p.random()) * m;
+    const walkT = (p, a, b) => dist(a, b) / (o.walk * p.f) + (b === 'FIN' || b === 'CHK' ? 0 : exp(p, o.dwell));
+    const qlog = []; // 1 分ごとの列の長さ
+    function seg(p, s) { if (p.seg) p.seg.push(s); }
+    function goNext(p, t, from) {
+      if (o.checkerModel !== 'fixed' && from === 'REC' && p.wantPre && !p.preDone) {
+        const d0 = walkT(p, 'REC', 'CHK'); seg(p, { k: 'w', a: 'REC', b: 'CHK', t0: t, t1: t + d0 }); p.cPre = true; at(t + d0, () => arriveC(p, t + d0)); return;
+      }
+      if (o.routeMode === 'free' && p.done < p.route.length) {
+        const left = p.route.slice(p.done); let best = 0, bs = 1e18;
+        left.forEach((k, i) => { const sc = (K[k].q.length + (K[k].busy ? 1 : 0)) * (o.video + 1.2) + dist(from, 'K' + k) / (o.walk * p.f); if (sc < bs) { bs = sc; best = i; } });
+        if (best) { const k = left[best]; p.route.splice(p.done + best, 1); p.route.splice(p.done, 0, k); }
+      }
+      const next = p.route[p.done];
+      if (next !== undefined) {
+        const to = 'K' + next, dt = walkT(p, from, to);
+        seg(p, { k: 'w', a: from, b: to, t0: t, t1: t + dt });
+        at(t + dt, () => arriveK(p, t + dt, next));
+      } else if (p.intent) {
+        if (o.checkerModel !== 'fixed' && !p.wantPost) {
+          const df = walkT(p, from, 'FIN'); seg(p, { k: 'w', a: from, b: 'FIN', t0: t, t1: t + df });
+          p.finArrive = t + df; at(t + df, () => arriveF(p, t + df)); return;
+        }
+        const d1 = walkT(p, from, 'CHK');
+        seg(p, { k: 'w', a: from, b: 'CHK', t0: t, t1: t + d1 });
+        if (o.checkerModel === 'fixed') {
+          const d2 = walkT(p, 'CHK', 'FIN');
+          seg(p, { k: 'c', s: 'CHK', t0: t + d1, t1: t + d1 + o.checkerDwell });
+          const ta = t + d1 + o.checkerDwell + d2;
+          seg(p, { k: 'w', a: 'CHK', b: 'FIN', t0: t + d1 + o.checkerDwell, t1: ta });
+          p.finArrive = ta; at(ta, () => arriveF(p, ta));
+        } else at(t + d1, () => arriveC(p, t + d1));
+      } else { p.leave = t; seg(p, { k: 'x', t0: t }); }
+    }
+    function kOpenAt(k, t) { // その台が動いているか（動き出す時刻を返す）
+      if (t < o.kioskOpen) return o.kioskOpen;
+      if (k === 4 && o.k04Down && t >= o.k04Down[0] && t < o.k04Down[1]) return o.k04Down[1];
+      return t;
+    }
+    function arriveK(p, t, k) {
+      const S = K[k];
+      if (t >= o.kioskClose) { p.done = p.route.length; p.cutK = true; goNext(p, t, 'K' + k); return; }
+      p.qIn = t; S.q.push(p); S.maxQ = Math.max(S.maxQ, S.q.length);
+      tryK(k, t);
+    }
+    function tryK(k, t) {
+      const S = K[k]; if (S.busy || !S.q.length) return;
+      const t0 = kOpenAt(k, t);
+      if (t0 > t) { if (!S.wake) { S.wake = true; at(t0, () => { S.wake = false; tryK(k, t0); }); } return; }
+      if (t >= o.kioskClose) { // 閉まった：列の人は屋外をあきらめてフィナーレへ
+        while (S.q.length) { const p = S.q.shift(); seg(p, { k: 'q', s: 'K' + k, t0: p.qIn, t1: t }); p.done = p.route.length; p.cutK = true; goNext(p, t, 'K' + k); }
+        return;
+      }
+      const p = S.q.shift(); S.busy = true;
+      const w = t - p.qIn; S.waitSum += w; S.n++; p.waitK += w;
+      seg(p, { k: 'q', s: 'K' + k, t0: p.qIn, t1: t });
+      const sv = o.video + (typeof o.kioskHandoff === 'number' ? o.kioskHandoff : hand[Math.floor(p.random() * hand.length)]);
+      seg(p, { k: 's', s: 'K' + k, t0: t, t1: t + sv });
+      p.done++; p.kDone = (p.kDone || 0) + 1; p.lastAct = t;
+      // 次の人が置けるのは演出が終わって受け渡しのあと。この人は演出の終わりに歩き出す
+      at(t + o.video, () => goNext(p, t + o.video, 'K' + k));
+      at(t + sv, () => { S.busy = false; tryK(k, t + sv); });
+    }
+    let rushOn = false; const modeLog = [];
+    function indicator(t) { const N = (o.rush && o.rush.N || 60) * 60; let c = 0;
+      for (const p of people) { if (!p.recd || p.finStart !== null) continue; if (t - p.lastAct <= N) c++; } return c; }
+    function decide(t) {
+      if (o.rush === 'always') return true; if (!o.rush) return false;
+      if (o.rush.closeOn && t >= o.rush.closeOn) { rushOn = true; return true; }
+      const c = indicator(t);
+      if (!rushOn && c >= o.rush.on) rushOn = true; else if (rushOn && c <= o.rush.off) rushOn = false;
+      return rushOn;
+    }
+    const C = { q: [], free: o.checkerStations, n: 0, waitSum: 0, maxQ: 0, busySec: 0 };
+    function arriveC(p, t) {
+      p.waitC = 0; p.preDone = true; p.cPre = false; C.n++; C.nPre = C.n;
+      goNext(p, t, 'CHK');
+    }
+    function arriveF(p, t) { if (t > o.finaleCut) return; p.qIn = t; const group = groups[p.group]; group.q.push(p); tryF(group, t); }
+    function tryF(group, t) {
+      while (group.free > 0 && group.q.length) {
+        if (t < o.finaleOpen) { if (!group.wake) { group.wake = true; at(o.finaleOpen, () => { group.wake = false; tryF(group, o.finaleOpen); }); } return; }
+        if (t > o.finaleCut) return;
+        const p = group.q.shift(); group.free--;
+        let delay = 0;
+        if (o.stagger > 0 && o.finaleStations >= 2) { const dlt = t - F.lastStart; if (dlt < 23.9) delay = Math.min(o.stagger, 23.9 - dlt); }
+        F.lastStart = t + delay;
+        const rm = decide(t); if (F.lastRm !== undefined && F.lastRm !== rm) F.sw = (F.sw||0)+1; F.lastRm = rm; F.rushN = (F.rushN || 0) + (rm ? 1 : 0); p.rush = rm;
+        const sv = o.finaleSeconds;
+        seg(p, { k: 'q', s: 'FIN', t0: p.qIn, t1: t });
+        seg(p, { k: 's', s: 'FIN', t0: t, t1: t + sv });
+        p.finStart = t; p.finWait = t - p.qIn; F.n++; F.served.push(p);
+        p.finEnd = t + sv; p.leave = p.finEnd; seg(p, { k: 'x', t0: p.finEnd });
+        at(p.finEnd + o.finaleExtra, () => { group.free++; tryF(group, p.finEnd + o.finaleExtra); });
+      }
+    }
+    people.forEach(p => at(p.t, () => {
+      seg(p, { k: 'r', t0: p.t }); p.lastAct = p.t; p.recd = true;
+      if (!p.route.length && !p.intent) { p.leave = p.t; seg(p, { k: 'x', t0: p.t }); return; }
+      goNext(p, p.t, 'REC');
+    }));
+    // 締めの時刻に列に残った人を数える
+    at(o.finaleCut + 0.001, () => {
+      F.cutList = groups.flatMap(g => g.q); F.cutQueue = F.cutList.length;
+      F.cutList.forEach(p => { p.sentHome = o.finaleCut; seg(p, { k: 'q', s: 'FIN', t0: p.qIn, t1: o.finaleCut }); seg(p, { k: 'h', t0: o.finaleCut }); });
+      for (const group of groups) group.q = [];
+    });
+    at(o.kioskClose, () => { for (let k = 1; k <= 7; k++) tryK(k, o.kioskClose); });
+    if (!o.study) for (let m = H(16, 0); m <= H(21, 0); m += 60) at(m, () => { qlog.push({ t: m, k: [1, 2, 3, 4, 5, 6, 7].map(k => K[k].q.length + (K[k].busy ? 1 : 0)), f: groups.reduce((n,g) => n+g.q.length, 0), c: C.q.length + (o.checkerStations - C.free), fIdle: groups.reduce((n,g) => n+g.free, 0), ind: indicator(m), rush: o.rush === 'always' ? 1 : (o.rush ? (rushOn || (o.rush.closeOn && m >= o.rush.closeOn) ? 1 : 0) : 0), served: F.n }); });
+    let guard = 0;
+    while (heap.a.length && guard++ < 5e6) { const [t, , f] = heap.pop(); f(t); }
+    // 締めのあとにフィナーレへ着いた人（列に並べなかった人）
+    const lateArrive = people.filter(p => p.intent && p.finArrive > o.finaleCut).length;
+    const intent = people.filter(p => p.intent).length;
+    const fArr = {}; people.forEach(p => { if (p.finArrive) { const b = Math.floor(p.finArrive / 900) * 900; fArr[b] = (fArr[b] || 0) + 1; } });
+    const finW = F.served.map(p => p.finWait).sort((a, b) => a - b);
+    const kw = people.filter(p => p.kDone).map(p => p.waitK / p.kDone).sort((a, b) => a - b);
+    const pick = (v, q) => v.length ? v[Math.min(v.length - 1, Math.floor(q * v.length))] : 0;
+    return {
+      opt: o, people: o.record || o.study ? people : null, qlog,
+      total: people.length, intent, finaleDone: F.n, sentHome: F.cutQueue + lateArrive, inQueueAtCut: F.cutQueue, lateArrive,
+      kioskVisits: [1, 2, 3, 4, 5, 6, 7].map(k => K[k].n), kioskWaitMin: [1, 2, 3, 4, 5, 6, 7].map(k => K[k].n ? K[k].waitSum / K[k].n / 60 : 0),
+      kioskMaxQ: [1, 2, 3, 4, 5, 6, 7].map(k => K[k].maxQ), kioskWaitPerVisitMed: pick(kw, .5) / 60, kioskWaitPerVisitP90: pick(kw, .9) / 60,
+      finaleWaitMed: pick(finW, .5) / 60, finaleWaitP90: pick(finW, .9) / 60, finaleMaxQ: Math.max(...qlog.map(x => x.f)),
+      finArrive15: fArr, cutKiosk: people.filter(p => p.cutK).length,
+      all7: people.filter(p => (p.kDone || 0) >= 7).length,
+      checkerWaitMed: (() => { const v = people.filter(p => p.waitC !== undefined).map(p => p.waitC).sort((a, b) => a - b); return v.length ? v[Math.floor(v.length / 2)] / 60 : 0; })(),
+      checkerMaxQ: C.maxQ, checkerN: C.n, checkerNPre: C.nPre || 0,
+      finaleIdleMin: (() => { const a = o.finaleOpen, b = o.finaleCut; let busy = 0; F.served.forEach(p => { busy += Math.max(0, Math.min(b, p.finEnd) - Math.max(a, p.finStart)); }); return (groups.length * o.finaleStations * (b - a) - busy) / 60; })(),
+      rushSessions: F.rushN || 0, switches: F.sw || 0,
+      firstFinale: F.served.length ? F.served[0].finStart : null,
+    };
+  }
+  root.FPSimAuto = { simulate, DEFAULTS, H };
+})(typeof window !== 'undefined' ? window : globalThis);
